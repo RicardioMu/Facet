@@ -1,0 +1,131 @@
+# Facet 无签名 CI 配置（Codemagic）
+# 目标：构建原始 Facet 工程的未签名 IPA 与 TrollStore 用 .tipa，仅手动触发，不发布 Release。
+# 与 GitHub Actions 版 Build IPA 的差异：
+#   - 不自动触发（不配置 triggering，默认仅手动构建）
+#   - 不取消并发构建、不写仓库权限、不创建/上传 GitHub Release
+#   - 不生成 CHANGELOG release notes
+#   - 产物保留期由 Codemagic 平台管理，未设置来源的 14 天策略
+# 与旧 FacetSandbox 模板的差异：
+#   - 构建对象改回 Facet.xcodeproj / scheme Facet
+#   - 不启用 Apple 开发签名，不要求证书与描述文件
+#   - 校验改为检查 Facet 工程、共享 scheme 与 TrollStore entitlements
+# 需要仓库根目录存在：
+#   - Facet.xcodeproj 与共享 scheme xcshareddata/xcschemes/Facet.xcscheme
+#   - Facet.tipa.entitlements（内含 no-sandbox）
+#   - Info.plist 或 project.yml（用于读取版本号）
+# 不要在 codemagic.yaml 中填写任何密钥。
+workflows:
+  facet-unsigned-ipa:
+    name: Facet · Unsigned IPA + TrollStore TIPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      # 对应原 GitHub Actions 的 xcode-27 runner；可按需改为具体已安装版本
+      xcode: "27.2"
+    scripts:
+      - name: Verify the Facet project, shared scheme and TrollStore entitlements
+        script: |
+          #!/usr/bin/env python3
+          import json, subprocess
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          project = Path('Facet.xcodeproj')
+          pbx = project / 'project.pbxproj'
+          scheme = project / 'xcshareddata/xcschemes/Facet.xcscheme'
+          entitlements = Path('Facet.tipa.entitlements')
+
+          for path in (pbx, scheme, entitlements):
+              if not path.is_file():
+                  raise SystemExit(
+                      f'Missing {path}. Supply the Facet project, shared scheme and '
+                      'TrollStore entitlements; no fallback.'
+                  )
+
+          if project.is_symlink() or any(p.is_symlink() for p in project.rglob('*')):
+              raise SystemExit('Symlinks are not allowed in the Facet project.')
+
+          ent_text = entitlements.read_text()
+          if 'no-sandbox' not in ent_text:
+              raise SystemExit('Facet.tipa.entitlements must contain the no-sandbox entitlement.')
+
+          data = json.loads(subprocess.check_output(
+              ['plutil', '-convert', 'json', '-o', '-', str(pbx)]
+          ))
+          objects = data['objects']
+          targets = objects[data['rootObject']]['targets']
+          facet = [t for t in targets
+                   if objects[t].get('isa') == 'PBXNativeTarget'
+                   and objects[t].get('name') == 'Facet']
+          if len(facet) != 1:
+              raise SystemExit('Expected exactly one Facet application target.')
+          app = objects[facet[0]]
+          if app.get('productType') != 'com.apple.product-type.application':
+              raise SystemExit('Expected the Facet target to be an iOS application.')
+
+          xml = ElementTree.parse(scheme)
+          entries = xml.findall('.//BuildActionEntry[@buildForArchiving="YES"]/BuildableReference')
+          if not entries:
+              raise SystemExit('The shared scheme must archive the Facet app.')
+          for ref in xml.iter('BuildableReference'):
+              if ref.get('ReferencedContainer') != 'container:Facet.xcodeproj' \
+                      or ref.get('BlueprintIdentifier') != facet[0]:
+                  raise SystemExit('The shared scheme must reference only the Facet app.')
+
+      - name: Log checked-out revision and Xcode version
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          git rev-parse --verify HEAD
+          xcodebuild -version
+
+      - name: Install ldid
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          brew install ldid
+
+      - name: Build unsigned IPA and TrollStore TIPA in an isolated copy
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          work=$(mktemp -d)
+          ditto "$CM_BUILD_DIR/." "$work/"
+          cd "$work"
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist 2>/dev/null || echo "")
+          if [[ -z "$VERSION" || "$VERSION" == *'$('* ]]; then
+            VERSION=$(grep -m1 'MARKETING_VERSION:' project.yml | awk '{print $2}' | tr -d '"')
+          fi
+          VERSION="${VERSION:-0.1.0}"
+          echo "Building Facet ${VERSION}"
+
+          xcodebuild -project Facet.xcodeproj -scheme Facet \
+            -configuration Release -sdk iphoneos ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$work/build" build
+
+          # ---- 普通未签名 IPA ----
+          mkdir -p "$work/ipa/Payload"
+          cp -R "$work/build/Facet.app" "$work/ipa/Payload/"
+          IPA="$work/Facet_${VERSION}.ipa"
+          (cd "$work/ipa" && zip -qr "$IPA" Payload)
+
+          # ---- TrollStore .tipa ----
+          # ldid 把 no-sandbox entitlement 伪签名到主二进制上，
+          # 使 Facet 在 TrollStore 下可直接读写系统文件（无需 hotd0g）。
+          mkdir -p "$work/tipa/Payload"
+          cp -R "$work/build/Facet.app" "$work/tipa/Payload/"
+          ldid -SFacet.tipa.entitlements "$work/tipa/Payload/Facet.app/Facet"
+          if ! ldid -e "$work/tipa/Payload/Facet.app/Facet" | grep -q 'no-sandbox'; then
+            echo "tipa 缺少 no-sandbox entitlement" >&2
+            exit 1
+          fi
+          TIPA="$work/Facet_${VERSION}.tipa"
+          (cd "$work/tipa" && zip -qr "$TIPA" Payload)
+
+          mkdir -p "$CM_BUILD_DIR/Facet-artifacts"
+          cp "$IPA" "$TIPA" "$CM_BUILD_DIR/Facet-artifacts/"
+    artifacts:
+      - Facet-artifacts/Facet_*.ipa
+      - Facet-artifacts/Facet_*.tipa
